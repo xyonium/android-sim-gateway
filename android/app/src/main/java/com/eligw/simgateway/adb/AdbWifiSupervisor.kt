@@ -55,7 +55,8 @@ class AdbWifiSupervisor(
             val supervisorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = supervisorScope
 
-            val loadedExpiry = prefs.adbWifiWindowExpiryMs.coerceAtLeast(0L)
+            val maxLoaded = nowProvider() + AdbWifiWindow.MAX_TTL_SECONDS * 1_000L
+            val loadedExpiry = prefs.adbWifiWindowExpiryMs.coerceIn(0L, maxLoaded)
             val now = nowProvider()
             if (AdbWifiWindow.isWindowActive(loadedExpiry, now)) {
                 windowExpiryWallMs = loadedExpiry
@@ -131,6 +132,17 @@ class AdbWifiSupervisor(
             periodicJob = null
             expiryJob?.cancel()
             expiryJob = null
+            val wasTimedWindow = !manualMode && windowExpiryWallMs > 0L
+            if (wasTimedWindow) {
+                // Leaving a timed window open would keep the adb port exposed
+                // after the service stops — close it here.
+                try {
+                    AdbWifiHelper.setWirelessAdbEnabled(appContext, false)
+                } catch (_: Throwable) {
+                }
+                windowExpiryWallMs = 0L
+                prefs.adbWifiWindowExpiryMs = 0L
+            }
             scopeToCancel = scope
             scope = null
             cbToUnregister = networkCallback
@@ -176,7 +188,10 @@ class AdbWifiSupervisor(
     suspend fun freshSnapshot(): AdbWifiState {
         return operationMutex.withLock {
             if (AdbWifiWindow.isWindowExpired(currentWindowExpiry(), nowProvider())) {
-                expireWindowIfNeeded()
+                // NOTE: expireWindowLocked() already runs under operationMutex;
+                // calling expireWindowIfNeeded() here would re-enter the
+                // non-reentrant Mutex and deadlock the supervisor.
+                return@withLock expireWindowLocked()
             }
             val now = nowProvider()
             val enabled = AdbWifiHelper.isWirelessAdbEnabled(appContext)
@@ -299,6 +314,7 @@ class AdbWifiSupervisor(
                 }
                 prefs.adbWifiWindowExpiryMs = expiry
                 scheduleExpiryJob(expiry)
+                schedulePeriodicJob()
                 GatewayEventBus.log("ADB Wi-Fi window opened for ${clampedTtl}s")
             } else {
                 synchronized(lock) {
@@ -313,11 +329,14 @@ class AdbWifiSupervisor(
 
             if (!rediscover) {
                 val ipNow = AdbWifiHelper.wifiIpAddress(appContext)
-                val preservedPort = if (wasAlreadyEnabled && ipNow != null && ipNow == currentState.ip) {
+                val preservedCandidate = if (wasAlreadyEnabled && ipNow != null && ipNow == currentState.ip) {
                     currentState.port
                 } else {
                     null
                 }
+                val preservedPort = if (preservedCandidate != null && ipNow != null &&
+                    AdbWifiHelper.isPortReachable(ipNow, preservedCandidate)
+                ) preservedCandidate else null
                 val state = readLiveBaseState(port = preservedPort, reason = null)
                 publishState(state, forceNotify = true)
                 return@withLock state
@@ -456,6 +475,24 @@ class AdbWifiSupervisor(
         val state = readLiveBaseState(port = null, reason = reason)
         publishState(state, forceNotify = true)
         return state
+    }
+
+
+    private fun schedulePeriodicJob() {
+        val targetScope = synchronized(lock) { if (started) scope else null } ?: return
+        synchronized(lock) {
+            periodicJob?.cancel()
+            periodicJob = targetScope.launch {
+                while (isActive && started) {
+                    val windowActive = AdbWifiWindow.isWindowActive(currentWindowExpiry(), nowProvider())
+                    delay(if (windowActive) WINDOW_REFRESH_MS else PERIODIC_REFRESH_MS)
+                    if (!started) break
+                    runSafe("periodic tick") {
+                        handlePeriodicTick()
+                    }
+                }
+            }
+        }
     }
 
     private fun scheduleExpiryJob(targetExpiryWallMs: Long) {
@@ -647,10 +684,13 @@ class AdbWifiSupervisor(
             return
         }
 
-        val endpoint = if (ip != null) {
-            AdbWifiDiscovery.discoverWithRetry(appContext)
-        } else {
-            null
+        val cachedPort = currentState.port
+        val endpoint = when {
+            ip != null && cachedPort != null && currentState.ip == ip &&
+                AdbWifiHelper.isPortReachable(ip, cachedPort) ->
+                AdbEndpoint(ip = ip, port = cachedPort, instanceName = currentState.ip)
+            ip != null -> AdbWifiDiscovery.discoverWithRetry(appContext)
+            else -> null
         }
         val stateNow = nowProvider()
         if (AdbWifiWindow.isWindowExpired(currentWindowExpiry(), stateNow)) {
@@ -738,7 +778,7 @@ class AdbWifiSupervisor(
             reason = reason,
             grantCommand = grantCmd,
             windowRemainingSecs = windowRemainingSecs
-        ).also { currentState = it }
+        )
     }
 
     private fun currentWindowExpiry(): Long = synchronized(lock) { windowExpiryWallMs }

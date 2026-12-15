@@ -57,6 +57,8 @@
     adbWindowBaseAt: 0,
     adbTickTimer: null,
     adbPollTimer: null,
+    adbInFlight: false,
+    adbUpdateBusy: false,
   };
 
   // API timeouts (ms). eSIM switch/download are long-running by design.
@@ -776,7 +778,11 @@
   }
 
   async function loadAdbStatus({ quiet = false, btn = null } = {}) {
+    // One in-flight query at a time: the 5s window poll must not stack
+    // freshSnapshot() calls on the phone while discovery is still running.
+    if (quiet && (state.adbInFlight || state.adbUpdateBusy)) return;
     const reqId = ++state.adbReqId;
+    state.adbInFlight = true;
     state.adbLastFetchAt = Date.now();
     if (btn) setBusy(btn, true, "刷新中…");
     try {
@@ -794,6 +800,7 @@
       renderAdbCard();
       if (!quiet) toast(e.message, "error");
     } finally {
+      state.adbInFlight = false;
       if (btn) setBusy(btn, false);
     }
   }
@@ -914,7 +921,7 @@
       <div class="adb-inline">
         <span class="chip ${windowChipClass}" id="ov-adb-window-state">${esc(windowChipText)}</span>
         <button class="btn btn-sm ${adb.enabled ? "btn-ghost" : "btn-primary"}" id="ov-adb-open-window" type="button">开启 5 分钟</button>
-        ${adb.enabled ? `<button class="btn btn-sm btn-ghost" id="ov-adb-close-window" type="button">立即关闭</button>` : ""}
+        ${(adb.enabled || getAdbRemainingSecs() > 0) ? `<button class="btn btn-sm btn-ghost" id="ov-adb-close-window" type="button">立即关闭</button>` : ""}
         ${adb.ssid ? `<span class="muted">Wi-Fi: ${esc(adb.ssid)}</span>` : ""}
       </div>
       ${adb.reason ? `<p class="hint">${esc(adb.reason)}</p>` : ""}`;
@@ -1037,6 +1044,7 @@
     if (updateBtn) {
       if (!window.confirm("确认通过无线 ADB 向手机安装/升级 Agent APK？")) return;
       setBusy(updateBtn, true, "安装中…");
+      state.adbUpdateBusy = true;
       state.adbSteps = null;
       renderAdbSteps();
       try {
@@ -1051,6 +1059,7 @@
         }
         toast(`远程升级失败：${e.message}`, "error", 7000);
       } finally {
+        state.adbUpdateBusy = false;
         setBusy(updateBtn, false);
         loadAdbStatus({ quiet: true });
       }

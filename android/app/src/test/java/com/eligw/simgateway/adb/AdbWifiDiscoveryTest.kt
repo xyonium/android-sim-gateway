@@ -39,12 +39,12 @@ class AdbWifiDiscoveryTest {
     }
 
     @Test
-    fun `selectBestEndpoint falls back to single valid candidate`() {
+    fun `selectBestEndpoint never picks a foreign IP when the local IP is known`() {
         val single = listOf(AdbEndpoint("192.168.1.77", 42222, null))
-        assertEquals(
-            AdbEndpoint("192.168.1.77", 42222, null),
-            AdbWifiDiscovery.selectBestEndpoint(single, localWifiIp = "192.168.1.50")
-        )
+        // A single reachable candidate on ANOTHER device must not be used:
+        // that would connect/install to the wrong phone on the same LAN.
+        assertNull(AdbWifiDiscovery.selectBestEndpoint(single, localWifiIp = "192.168.1.50"))
+        // Without a known local IP a single candidate is still accepted.
         assertEquals(
             AdbEndpoint("192.168.1.77", 42222, null),
             AdbWifiDiscovery.selectBestEndpoint(single, localWifiIp = null)

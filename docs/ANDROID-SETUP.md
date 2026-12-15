@@ -34,6 +34,8 @@ http://<服务端IP>:8787/api/v1/agent/apk
 
 下载后点安装，按提示允许「安装未知应用」即可。
 
+> 该接口需要 WebUI 登录（先在同一浏览器登录 WebUI，再打开下载链接）。
+
 ### B. 电脑 `adb install`（需要 USB 调试或无线调试已开）
 ```bash
 adb install -r app-release.apk
@@ -130,8 +132,9 @@ adb shell dumpsys package com.eligw.simgateway | findstr WRITE_SECURE_SETTINGS
 
 - App 用 Android `NsdManager` 浏览 mDNS-SD 服务 **`_adb-tls-connect._tcp`** 拿到当前端口（`getprop` 读不到，SELinux 禁止）；
 - 拿到的每个候选端口都会在手机侧做一次 **TCP 连通性校验**，校验失败（adbd 已换端口的陈旧 mDNS 记录）直接丢弃并继续重试；
-- **每次开关无线调试、Wi-Fi 重连、以及服务端查询 `get_adb_wifi` 时都会重新发现+校验**（`freshSnapshot`），服务端不会拿旧端口去 `adb connect`；
-- 端口每次 adbd 重启都是随机的（实测 40171 → 35999 → 34887 → 46055），所以任何地方都不缓存端口。
+- 每次**开关无线调试**后会重新发现+校验；服务端每次查询 `get_adb_wifi` 也会先对缓存端口做 TCP 探测，失效就重新发现（`freshSnapshot`）——**缓存端口永远是验证过的**；
+- 手机端缓存的端口只在使用前探测通过时才复用，30 秒状态推送里的端口可能略旧，但真正执行 `adb connect`/`install` 的命令前都会走校验过的 `get_adb_wifi`；
+- 端口每次 adbd 重启都是随机的（实测 40171 → 35999 → 34887 → 46055），所以任何地方都不会长期信任缓存端口。
 
 ## 6. 按需无线调试窗口（安全模式，推荐）
 

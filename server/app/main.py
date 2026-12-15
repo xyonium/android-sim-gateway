@@ -17,11 +17,13 @@ Phase 3:  /api/v1/egress/*            (single-phone VoWiFi gateway: PassWall SOC
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import contextlib
 import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import time
@@ -372,6 +374,45 @@ async def _run_adb_step(argv: list[str], timeout: float) -> tuple[dict, bool]:
     )
 
 
+ADB_GRANT_COMMAND_RE = re.compile(
+    r"^adb shell pm grant ([A-Za-z0-9_.]+) android\.permission\.WRITE_SECURE_SETTINGS$"
+)
+_ADB_UPDATE_LOCK = asyncio.Lock()
+
+
+def _sanitize_adb_host(raw) -> Optional[str]:
+    """Accept only a literal IPv4/IPv6 address announced by the agent.
+
+    The host ends up in an argv list and in a copy-pasteable shell command, so
+    hostname/option injection (`-x`, `127.0.0.1`, ``;`` …) must never pass.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > 64:
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return None
+    return str(addr)
+
+
+def _adb_target(ip: Optional[str], port: Optional[int]) -> Optional[str]:
+    if not ip or port is None:
+        return None
+    host = f"[{ip}]" if ":" in ip else ip
+    return f"{host}:{port}"
+
+
+def _is_valid_grant_command(cmd: str) -> bool:
+    return bool(cmd) and bool(ADB_GRANT_COMMAND_RE.match(cmd.strip()))
+
+
 def _build_adb_response(
     data: dict,
     meta: dict,
@@ -418,7 +459,7 @@ def _build_adb_response(
     granted = bool(data.get("granted", False))
     enabled = bool(data.get("enabled", False))
     raw_ip = data.get("ip")
-    ip = str(raw_ip).strip() if isinstance(raw_ip, str) and raw_ip.strip() else None
+    ip = _sanitize_adb_host(raw_ip)
     raw_port = data.get("port")
     port: Optional[int] = None
     if raw_port is not None and not isinstance(raw_port, bool):
@@ -426,6 +467,8 @@ def _build_adb_response(
             port = int(raw_port)
         except (TypeError, ValueError):
             port = None
+    if port is not None and not (1 <= port <= 65535):
+        port = None
     raw_remaining = data.get("window_remaining_secs")
     window_remaining_secs = 0
     if raw_remaining is not None and not isinstance(raw_remaining, bool):
@@ -433,8 +476,9 @@ def _build_adb_response(
             window_remaining_secs = max(0, int(raw_remaining))
         except (TypeError, ValueError):
             window_remaining_secs = 0
-    grant_cmd = str(data.get("grant_command") or DEFAULT_ADB_GRANT_COMMAND)
-    connect_cmd = f"adb connect {ip}:{port}" if ip and port is not None else None
+    agent_grant = str(data.get("grant_command") or "")
+    grant_cmd = agent_grant if _is_valid_grant_command(agent_grant) else DEFAULT_ADB_GRANT_COMMAND
+    connect_cmd = f"adb connect {_adb_target(ip, port)}" if ip and port is not None else None
     computed_hint = hint
     if not granted and not computed_hint:
         computed_hint = f"手机尚未授予 WRITE_SECURE_SETTINGS 权限，请通过 USB 连接电脑执行一次：{grant_cmd}"
@@ -749,9 +793,12 @@ def create_app(
         return {"ok": True, "data": data, "agent": hub.status_snapshot()}
 
     # ----- agent wireless ADB + remote APK update
-    async def _fetch_agent_adb(meta: dict) -> dict:
+    async def _fetch_agent_adb(meta: dict, timeout: Optional[float] = None) -> dict:
         try:
-            data = await hub.send_command("get_adb_wifi", {})
+            if timeout is None:
+                data = await hub.send_command("get_adb_wifi", {})
+            else:
+                data = await hub.send_command("get_adb_wifi", {}, timeout=max(1.0, float(timeout)))
         except Exception as exc:
             if _is_unknown_command(exc):
                 return _build_adb_response({}, meta, settings, supported=False)
@@ -813,6 +860,15 @@ def create_app(
     @api.post("/agent/update")
     async def update_agent_via_adb(request: Request) -> dict:
         principal = auth.authenticate(request)
+        if _ADB_UPDATE_LOCK.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "ok": False,
+                    "code": "ADB_UPDATE_BUSY",
+                    "error": "另一个远程安装任务正在进行，请稍后再试",
+                },
+            )
         if not settings.allow_adb_update:
             raise HTTPException(
                 status_code=403,
@@ -827,6 +883,15 @@ def create_app(
         if apk_path is None or not meta["apk_available"]:
             raise HTTPException(status_code=404, detail="服务端未配置 Agent APK 或文件不存在")
 
+        await _ADB_UPDATE_LOCK.acquire()
+        try:
+            return await _run_update_agent_via_adb(request, principal, meta, apk_path)
+        finally:
+            _ADB_UPDATE_LOCK.release()
+
+    async def _run_update_agent_via_adb(
+        request: Request, principal, meta: dict, apk_path
+    ) -> dict:
         adb_info = await _fetch_agent_adb(meta)
         if not adb_info.get("supported"):
             raise HTTPException(
@@ -867,13 +932,32 @@ def create_app(
         window_closed = False
         ip = adb_info.get("ip")
         port = adb_info.get("port")
-        target: Optional[str] = f"{ip}:{port}" if ip and port is not None else None
+        target: Optional[str] = _adb_target(ip, port)
         pending_http_exc: Optional[HTTPException] = None
 
         def _remaining() -> float:
             return max(0.0, timeout_secs - (time.monotonic() - started))
 
+        def _rpc_budget(cap: float = 45.0) -> float:
+            return max(1.0, min(cap, _remaining() if _remaining() > 0 else cap))
+
         try:
+            # A timed window that is about to expire could close mid-install;
+            # extend it (manual no-TTL mode is left alone).
+            rem_now = int(adb_info.get("window_remaining_secs") or 0)
+            if adb_info.get("enabled") and ip and port is not None and 0 < rem_now < 60:
+                try:
+                    ext_data = await hub.send_command(
+                        "set_wireless_adb",
+                        {"enabled": True, "rediscover": False, "ttl_seconds": ADB_WINDOW_TTL_SECS},
+                        timeout=_rpc_budget(),
+                    )
+                    if isinstance(ext_data, dict):
+                        hub.state.adb_wifi = dict(ext_data)
+                        window_opened = True
+                except Exception as ext_exc:
+                    log.warning("failed to extend wireless ADB window: %s", ext_exc)
+
             if not adb_info.get("enabled") or not ip or port is None:
                 open_data = await hub.send_command(
                     "set_wireless_adb",
@@ -882,6 +966,7 @@ def create_app(
                         "rediscover": True,
                         "ttl_seconds": ADB_WINDOW_TTL_SECS,
                     },
+                    timeout=_rpc_budget(),
                 )
                 window_opened = True
                 if isinstance(open_data, dict):
@@ -902,7 +987,7 @@ def create_app(
                     if rem_poll <= 0:
                         break
                     await asyncio.sleep(min(ADB_PORT_POLL_INTERVAL_SECS, rem_poll))
-                    polled = await _fetch_agent_adb(meta)
+                    polled = await _fetch_agent_adb(meta, timeout=_rpc_budget())
                     ip = polled.get("ip")
                     port = polled.get("port")
 
@@ -916,10 +1001,28 @@ def create_app(
                     },
                 )
             else:
-                target = f"{ip}:{port}"
+                target = _adb_target(ip, port)
                 connect_step, timed_out = await _run_adb_step([adb_exe, "connect", target], _remaining())
                 steps.append(connect_step)
-                if not timed_out and connect_step["exit_code"] == 0:
+                connect_out = (connect_step.get("stdout") or "") + (connect_step.get("stderr") or "")
+                lowered = connect_out.lower()
+                failed_words = (
+                    "cannot connect", "failed to connect", "unable to connect",
+                    "connection refused", "actively refused", "no connection could be made",
+                )
+                connect_ok = connect_step.get("exit_code") == 0 and not any(
+                    w in lowered for w in failed_words
+                )
+                if not timed_out and not connect_ok:
+                    pending_http_exc = HTTPException(
+                        status_code=502,
+                        detail={
+                            "ok": False,
+                            "code": "ADB_CONNECT_FAILED",
+                            "error": f"adb connect 失败：{connect_out.strip()[:200] or '无输出'}",
+                        },
+                    )
+                elif not timed_out and connect_ok:
                     rem = _remaining()
                     if rem <= 0:
                         timed_out = True
@@ -953,9 +1056,11 @@ def create_app(
             # usually down for a couple of seconds right after a successful
             # install. Retry the close command across that reconnect; a hard
             # agent error (e.g. ADB_CLOSE_FAILED) is not worth retrying.
-            for _attempt in range(4):
+            for _attempt in range(6):
                 try:
-                    close_data = await hub.send_command("set_wireless_adb", {"enabled": False})
+                    close_data = await hub.send_command(
+                        "set_wireless_adb", {"enabled": False}, timeout=10.0
+                    )
                     if isinstance(close_data, dict):
                         hub.state.adb_wifi = dict(close_data)
                     window_closed = True
@@ -964,10 +1069,10 @@ def create_app(
                     window_closed = False
                     retryable = isinstance(close_exc, (AgentOffline, AgentDisconnected))
                     log.warning(
-                        "failed to close wireless ADB window after update (attempt %d/4, retryable=%s): %s",
+                        "failed to close wireless ADB window after update (attempt %d/6, retryable=%s): %s",
                         _attempt + 1, retryable, close_exc,
                     )
-                    if not retryable or _attempt == 3:
+                    if not retryable or _attempt == 5:
                         break
                     await asyncio.sleep(1.5)
 

@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import com.eligw.simgateway.service.GatewayEventBus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,6 +56,8 @@ object AdbWifiDiscovery {
             withTimeoutOrNull(timeoutMs) {
                 discoverInternal(context.applicationContext, timeoutMs)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -62,8 +65,8 @@ object AdbWifiDiscovery {
 
     suspend fun discoverWithRetry(
         context: Context,
-        attempts: Int = 10,
-        delayMs: Long = 1_500L
+        attempts: Int = 5,
+        delayMs: Long = 800L
     ): AdbEndpoint? {
         val safeAttempts = attempts.coerceAtLeast(1)
         val safeDelayMs = delayMs.coerceAtLeast(0L)
@@ -76,6 +79,8 @@ object AdbWifiDiscovery {
             if (attempt < safeAttempts && safeDelayMs > 0L) {
                 try {
                     delay(safeDelayMs)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Throwable) {
                     return null
                 }
@@ -124,6 +129,7 @@ object AdbWifiDiscovery {
             if (prefixMatches.size > 1) return null
         }
 
+        if (normalizedLocalIp != null) return null
         if (valid.size == 1) return valid.first()
         return null
     }
@@ -150,6 +156,7 @@ object AdbWifiDiscovery {
         val resolvedChannel = Channel<AdbEndpoint>(Channel.UNLIMITED)
         val discoveryFailed = CompletableDeferred<Unit>()
         val discoveryRegistered = AtomicBoolean(false)
+        val callbacksClosed = AtomicBoolean(false)
 
         val serviceInfoCallbacks = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             Collections.synchronizedList(mutableListOf<NsdManager.ServiceInfoCallback>())
@@ -227,11 +234,15 @@ object AdbWifiDiscovery {
                                 // Ignore
                             }
                         }
+                        val list = serviceInfoCallbacks ?: continue
+                        synchronized(list) {
+                            if (callbacksClosed.get()) return@launch
+                            list.add(cb)
+                        }
                         try {
-                            serviceInfoCallbacks?.add(cb)
                             nsdManager.registerServiceInfoCallback(info, callbackExecutor, cb)
                         } catch (_: Throwable) {
-                            serviceInfoCallbacks?.remove(cb)
+                            synchronized(list) { list.remove(cb) }
                         }
                     }
                 } else {
@@ -247,7 +258,10 @@ object AdbWifiDiscovery {
             }
 
             verifyJob = launch(Dispatchers.IO) {
+                val seen = HashSet<String>()
                 for (cand in verifyChannel) {
+                    val key = "${cand.ip}:${cand.port}"
+                    if (!seen.add(key)) continue
                     // mDNS answers can be stale for a moment after adbd restarts;
                     // only accept a port that actually accepts a TCP connection.
                     if (AdbWifiHelper.isPortReachable(cand.ip, cand.port, PORT_PROBE_TIMEOUT_MS)) {
@@ -320,7 +334,10 @@ object AdbWifiDiscovery {
             resolvedChannel.close()
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && serviceInfoCallbacks != null) {
-                val snapshot = synchronized(serviceInfoCallbacks) { serviceInfoCallbacks.toList() }
+                val snapshot = synchronized(serviceInfoCallbacks) {
+                    callbacksClosed.set(true)
+                    serviceInfoCallbacks.toList().also { serviceInfoCallbacks.clear() }
+                }
                 for (cb in snapshot) {
                     runCatching { nsdManager.unregisterServiceInfoCallback(cb) }
                 }
