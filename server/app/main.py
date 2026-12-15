@@ -949,14 +949,27 @@ def create_app(
             else:
                 pending_http_exc = _agent_error_to_http(exc, "set_wireless_adb")
         finally:
-            try:
-                close_data = await hub.send_command("set_wireless_adb", {"enabled": False})
-                if isinstance(close_data, dict):
-                    hub.state.adb_wifi = dict(close_data)
-                window_closed = True
-            except Exception as close_exc:
-                log.warning("failed to close wireless ADB window after update: %s", close_exc)
-                window_closed = False
+            # `adb install -r` restarts the agent process, so the socket is
+            # usually down for a couple of seconds right after a successful
+            # install. Retry the close command across that reconnect; a hard
+            # agent error (e.g. ADB_CLOSE_FAILED) is not worth retrying.
+            for _attempt in range(4):
+                try:
+                    close_data = await hub.send_command("set_wireless_adb", {"enabled": False})
+                    if isinstance(close_data, dict):
+                        hub.state.adb_wifi = dict(close_data)
+                    window_closed = True
+                    break
+                except Exception as close_exc:
+                    window_closed = False
+                    retryable = isinstance(close_exc, (AgentOffline, AgentDisconnected))
+                    log.warning(
+                        "failed to close wireless ADB window after update (attempt %d/4, retryable=%s): %s",
+                        _attempt + 1, retryable, close_exc,
+                    )
+                    if not retryable or _attempt == 3:
+                        break
+                    await asyncio.sleep(1.5)
 
         duration_ms = int((time.monotonic() - started) * 1000)
         installed = (

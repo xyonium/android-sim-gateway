@@ -101,7 +101,11 @@ class AdbWifiSupervisor(
 
             periodicJob = supervisorScope.launch {
                 while (isActive && started) {
-                    delay(PERIODIC_REFRESH_MS)
+                    // While a window is open, re-heal quickly: an app update (adb
+                    // install -r) restarts the agent and the framework may have
+                    // zeroed adb_wifi_enabled in the meantime.
+                    val windowActive = AdbWifiWindow.isWindowActive(currentWindowExpiry(), nowProvider())
+                    delay(if (windowActive) WINDOW_REFRESH_MS else PERIODIC_REFRESH_MS)
                     if (!started) break
                     runSafe("periodic tick") {
                         handlePeriodicTick()
@@ -797,5 +801,6 @@ class AdbWifiSupervisor(
         private const val WIFI_AVAILABLE_DEBOUNCE_MS = 3_000L
         private const val POST_ENABLE_WAIT_MS = 2_000L
         private const val PERIODIC_REFRESH_MS = 5 * 60_000L
+        private const val WINDOW_REFRESH_MS = 20_000L
     }
 }
