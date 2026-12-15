@@ -1,6 +1,8 @@
 package com.eligw.simgateway.adb
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.net.InetAddress
@@ -50,5 +52,19 @@ class AdbWifiHelperTest {
         )
         assertNull(AdbWifiHelper.selectWifiIpv4(ipv6AndLoopbackOnly))
         assertNull(AdbWifiHelper.selectWifiIpv4(emptyList()))
+    }
+
+    @Test
+    fun `isPortReachable accepts a listening socket and rejects a closed port`() {
+        val server = java.net.ServerSocket(0)
+        try {
+            val port = server.localPort
+            assertTrue(AdbWifiHelper.isPortReachable("127.0.0.1", port, 300))
+        } finally {
+            server.close()
+        }
+        assertFalse(AdbWifiHelper.isPortReachable("127.0.0.1", 1, 200))
+        assertFalse(AdbWifiHelper.isPortReachable("", 1234, 100))
+        assertFalse(AdbWifiHelper.isPortReachable("127.0.0.1", 0, 100))
     }
 }

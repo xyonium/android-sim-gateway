@@ -13,6 +13,8 @@ import android.os.Build
 import android.provider.Settings
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 
 object AdbWifiHelper {
 
@@ -55,6 +57,22 @@ object AdbWifiHelper {
             Result.failure(SecurityException("未授予 WRITE_SECURE_SETTINGS", e))
         } catch (e: Throwable) {
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Quick TCP probe: is something actually listening on [host]:[port]?
+     * Used to reject stale mDNS records after adbd restarts on a new random port.
+     */
+    fun isPortReachable(host: String, port: Int, timeoutMs: Int = 700): Boolean {
+        if (host.isBlank() || port !in 1..65535) return false
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs.coerceAtLeast(50))
+                true
+            }
+        } catch (_: Throwable) {
+            false
         }
     }
 

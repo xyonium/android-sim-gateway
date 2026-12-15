@@ -126,6 +126,13 @@ adb shell dumpsys package com.eligw.simgateway | findstr WRITE_SECURE_SETTINGS
 
 ---
 
+## 端口发现机制（为什么端口变了也能自动跟上）
+
+- App 用 Android `NsdManager` 浏览 mDNS-SD 服务 **`_adb-tls-connect._tcp`** 拿到当前端口（`getprop` 读不到，SELinux 禁止）；
+- 拿到的每个候选端口都会在手机侧做一次 **TCP 连通性校验**，校验失败（adbd 已换端口的陈旧 mDNS 记录）直接丢弃并继续重试；
+- **每次开关无线调试、Wi-Fi 重连、以及服务端查询 `get_adb_wifi` 时都会重新发现+校验**（`freshSnapshot`），服务端不会拿旧端口去 `adb connect`；
+- 端口每次 adbd 重启都是随机的（实测 40171 → 35999 → 34887 → 46055），所以任何地方都不缓存端口。
+
 ## 6. 按需无线调试窗口（安全模式，推荐）
 
 **默认无线调试是关的**，没有 adb 端口暴露。需要用 ADB 时（例如升级 APK）：

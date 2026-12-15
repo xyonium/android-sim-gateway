@@ -904,7 +904,7 @@ class GatewayService : LifecycleService() {
                         ProtocolCodec.encodeCallStateData(state)
                     }
                     is CommandPayload.GetAdbWifi -> {
-                        ProtocolCodec.encodeAdbWifiData(adbWifiSupervisor.snapshotCheckingExpiry())
+                        ProtocolCodec.encodeAdbWifiData(adbWifiSupervisor.freshSnapshot())
                     }
                     is CommandPayload.SetWirelessAdb -> {
                         val state = adbWifiSupervisor.setWirelessAdb(

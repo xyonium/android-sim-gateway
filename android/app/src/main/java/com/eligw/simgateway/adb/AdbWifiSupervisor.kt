@@ -163,6 +163,63 @@ class AdbWifiSupervisor(
         return buildSnapshotState(nowProvider())
     }
 
+    /**
+     * Verify the cached port with a TCP probe and re-discover when it is stale.
+     * adbd picks a new random port on every toggle/restart, so a cached port can
+     * go dead at any time. [snapshot]/[snapshotCheckingExpiry] stay cheap; this
+     * one is for the server-facing "give me the live port" query.
+     */
+    suspend fun freshSnapshot(): AdbWifiState {
+        return operationMutex.withLock {
+            if (AdbWifiWindow.isWindowExpired(currentWindowExpiry(), nowProvider())) {
+                expireWindowIfNeeded()
+            }
+            val now = nowProvider()
+            val enabled = AdbWifiHelper.isWirelessAdbEnabled(appContext)
+            val ip = AdbWifiHelper.wifiIpAddress(appContext)
+            if (!enabled || ip == null) return@withLock buildSnapshotState(now)
+
+            val cached = currentState.port
+            if (cached != null && currentState.ip == ip &&
+                AdbWifiHelper.isPortReachable(ip, cached)) {
+                return@withLock buildSnapshotState(now)
+            }
+
+            val endpoint = AdbWifiDiscovery.discoverWithRetry(appContext, attempts = 4, delayMs = 700)
+            val ssid = AdbWifiHelper.wifiSsid(appContext)
+            val grantCmd = AdbWifiHelper.grantCommand(appContext.packageName)
+            val stateNow = nowProvider()
+            val remaining = currentWindowRemainingSecs(stateNow)
+            val state = if (endpoint != null) {
+                AdbWifiState(
+                    granted = AdbWifiHelper.isSecureSettingsGranted(appContext),
+                    enabled = true,
+                    ip = endpoint.ip,
+                    port = endpoint.port,
+                    ssid = ssid,
+                    updatedAt = stateNow,
+                    reason = null,
+                    grantCommand = grantCmd,
+                    windowRemainingSecs = remaining
+                )
+            } else {
+                AdbWifiState(
+                    granted = AdbWifiHelper.isSecureSettingsGranted(appContext),
+                    enabled = true,
+                    ip = ip,
+                    port = null,
+                    ssid = ssid,
+                    updatedAt = stateNow,
+                    reason = "端口已失效，重新发现失败（adb 可能正在重启）",
+                    grantCommand = grantCmd,
+                    windowRemainingSecs = remaining
+                )
+            }
+            publishState(state, forceNotify = true)
+            state
+        }
+    }
+
     suspend fun setWirelessAdb(
         enabled: Boolean,
         rediscover: Boolean = true,

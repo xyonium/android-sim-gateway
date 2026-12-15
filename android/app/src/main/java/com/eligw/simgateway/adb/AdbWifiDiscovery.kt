@@ -41,6 +41,7 @@ object AdbWifiDiscovery {
     private const val RETRY_ATTEMPT_TIMEOUT_MS = 3_500L
     private const val RESOLVE_TIMEOUT_MS = 2_500L
     private const val SETTLE_WINDOW_MS = 1_500L
+    private const val PORT_PROBE_TIMEOUT_MS = 600
 
     private val callbackExecutor: Executor by lazy {
         Executors.newSingleThreadExecutor { runnable ->
@@ -145,6 +146,7 @@ object AdbWifiDiscovery {
         val localWifiIp = AdbWifiHelper.wifiIpAddress(appContext)
 
         val foundChannel = Channel<NsdServiceInfo>(Channel.UNLIMITED)
+        val verifyChannel = Channel<AdbEndpoint>(Channel.UNLIMITED)
         val resolvedChannel = Channel<AdbEndpoint>(Channel.UNLIMITED)
         val discoveryFailed = CompletableDeferred<Unit>()
         val discoveryRegistered = AtomicBoolean(false)
@@ -184,6 +186,7 @@ object AdbWifiDiscovery {
             }
         }
 
+        var verifyJob: Job? = null
         var resolverJob: Job? = null
         try {
             try {
@@ -206,7 +209,7 @@ object AdbWifiDiscovery {
                                 val ip = pickResolvedHost(serviceInfo.hostAddresses, localWifiIp)
                                 val port = serviceInfo.port
                                 if (ip != null && port in 1..65535) {
-                                    resolvedChannel.trySend(
+                                    verifyChannel.trySend(
                                         AdbEndpoint(
                                             ip = ip,
                                             port = port,
@@ -237,8 +240,18 @@ object AdbWifiDiscovery {
                             resolveLegacy(nsdManager, info, localWifiIp)
                         }
                         if (resolved != null) {
-                            resolvedChannel.trySend(resolved)
+                            verifyChannel.trySend(resolved)
                         }
+                    }
+                }
+            }
+
+            verifyJob = launch(Dispatchers.IO) {
+                for (cand in verifyChannel) {
+                    // mDNS answers can be stale for a moment after adbd restarts;
+                    // only accept a port that actually accepts a TCP connection.
+                    if (AdbWifiHelper.isPortReachable(cand.ip, cand.port, PORT_PROBE_TIMEOUT_MS)) {
+                        resolvedChannel.trySend(cand)
                     }
                 }
             }
@@ -301,7 +314,9 @@ object AdbWifiDiscovery {
             selectBestEndpoint(candidates.values.toList(), localWifiIp)
         } finally {
             resolverJob?.cancel()
+            verifyJob?.cancel()
             foundChannel.close()
+            verifyChannel.close()
             resolvedChannel.close()
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && serviceInfoCallbacks != null) {

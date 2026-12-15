@@ -40,3 +40,5 @@ server/data/
 agent.apk
 
 !**/.env.example
+
+.codegraph/
