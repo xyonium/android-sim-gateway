@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#0b0f14" />
+  <meta name="description" content="Android SIM Gateway — 双卡 eSIM 远程切卡、短信网关与保号管家" />
+  <title>Android SIM Gateway · 双卡 eSIM 网关</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/static/style.css" />
+  <!-- Apply the saved theme before first paint: no light/dark flash. -->
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("asgw-theme");
+        var light = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+        var theme = saved || (light ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", theme === "light" ? "#f4f6fa" : "#0b0f14");
+      } catch (e) { /* private mode: keep the dark default */ }
+    })();
+  </script>
+</head>
+<body>
+  <!-- ============================ 登录 ============================ -->
+  <div id="login-view" class="login-wrap hidden">
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="brand">
+        <div class="brand-logo">SIM</div>
+        <div>
+          <h1>Android SIM Gateway</h1>
+          <p class="muted">eSIM 远程切卡 · 短信网关 · 保号管家</p>
+        </div>
+      </div>
+      <!-- 单账号系统：用隐藏字段提示密码管理器，避免它把 token 填进密码框 -->
+      <input class="login-user" type="text" name="username" value="admin" autocomplete="username"
+             readonly tabindex="-1" aria-hidden="true" />
+      <div class="login-fields">
+        <label class="field" for="login-password">
+          <span>管理密码</span>
+          <input id="login-password" class="input" type="password" placeholder="GATEWAY_ADMIN_PASSWORD"
+                 autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false"
+                 inputmode="text" enterkeyhint="go" required />
+        </label>
+        <button class="btn btn-primary btn-block" id="login-submit" type="submit">登录</button>
+      </div>
+      <p class="hint">密码在首次启动时于服务器日志中打印，也可通过环境变量 <code>GATEWAY_ADMIN_PASSWORD</code> 指定。</p>
+      <p class="error-text" id="login-error" role="alert"></p>
+    </form>
+  </div>
+
+  <!-- ============================ 主界面 ============================ -->
+  <div id="app-view" class="app hidden">
+    <header class="topbar">
+      <div class="brand small">
+        <div class="brand-logo">SIM</div>
+        <div class="brand-text">
+          <strong>SIM Gateway</strong>
+          <span class="muted" id="topbar-sub">双卡 eSIM 网关</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="conn-badge" class="badge badge-offline"><i class="dot"></i><span>未连接</span></span>
+        <button class="icon-btn" id="theme-toggle" title="切换深色 / 浅色" aria-label="切换主题">◐</button>
+        <button class="icon-btn" id="logout-btn" title="退出登录" aria-label="退出登录">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab">概览</button>
+      <button class="tab" data-tab="esim" role="tab">eSIM 管理</button>
+      <button class="tab tab-with-dot" data-tab="sms" role="tab">短信 <span class="tab-dot hidden" id="sms-unread-dot" aria-label="有未读短信"></span></button>
+      <button class="tab tab-with-dot" data-tab="calls" role="tab">通话 <span class="tab-dot call-ring-dot hidden" id="call-ring-dot" aria-label="有来电振铃"></span></button>
+      <button class="tab" data-tab="egress" role="tab">VoWiFi 出口</button>
+      <button class="tab" data-tab="automation" role="tab">通知与保号</button>
+      <button class="tab" data-tab="audit" role="tab">审计日志</button>
+    </nav>
+
+    <div id="call-incoming-banner" class="banner call-banner hidden" role="alert">
+      <span class="banner-text">📞 <strong id="call-banner-caller">未知号码</strong> <span id="call-banner-slot" class="chip"></span> 正在来电振铃…</span>
+      <div class="section-actions">
+        <button class="btn btn-primary btn-sm" id="call-banner-answer" type="button">接听</button>
+        <button class="btn btn-danger btn-sm" id="call-banner-hangup" type="button">挂断</button>
+        <button class="btn btn-ghost btn-sm" id="call-banner-goto" type="button">打开通话页</button>
+      </div>
+    </div>
+
+    <main class="content">
+      <!-- ---------------------------- 概览 ---------------------------- -->
+      <section class="panel active" id="tab-overview">
+        <div class="hero card">
+          <div class="hero-main">
+            <div class="device-emoji">📱</div>
+            <div>
+              <h2 id="ov-market-name">Redmi 设备</h2>
+              <p class="muted" id="ov-device-meta">等待 Agent 连接…</p>
+            </div>
+          </div>
+          <div class="hero-stats">
+            <div class="stat">
+              <span class="stat-label">电量</span>
+              <span class="stat-value" id="ov-battery">--</span>
+              <div class="battery"><div class="battery-fill" id="ov-battery-fill"></div></div>
+            </div>
+            <div class="stat">
+              <span class="stat-label">充电</span>
+              <span class="stat-value" id="ov-charging">--</span>
+            </div>
+            <div class="stat">
+              <span class="stat-label">最近心跳</span>
+              <span class="stat-value" id="ov-last-seen">--</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid two">
+          <div class="card">
+            <div class="card-head">
+              <h3>Agent 连接</h3>
+              <button class="btn btn-ghost btn-sm" id="ov-refresh-status">刷新状态</button>
+            </div>
+            <div class="kv">
+              <span>状态</span><span id="ov-agent-state">--</span>
+              <span>WebSocket 地址</span>
+              <div class="copy-row">
+                <code class="code" id="ov-ws-url">--</code>
+                <button class="icon-btn tiny" data-copy="ov-ws-url" title="复制">⧉</button>
+              </div>
+              <span>连接 Token</span>
+              <div class="copy-row">
+                <code class="code" id="ov-token">--</code>
+                <button class="icon-btn tiny" data-eye="ov-token" title="显示 / 隐藏">👁</button>
+                <button class="icon-btn tiny" data-copy="ov-token" title="复制">⧉</button>
+              </div>
+              <span>App 签名 SHA-1</span>
+              <div class="copy-row">
+                <code class="code" id="ov-sha1">--</code>
+                <button class="icon-btn tiny" data-copy="ov-sha1" title="复制用于 ARA-M / ARA 规则">⧉</button>
+              </div>
+            </div>
+            <p class="hint">在 Android 上填写令牌即可连接；ARA-M / eSIM 写入需将 App 签名 SHA-1 加入运营商 ARA 规则或使用 ESTKme 授权。</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>系统概况</h3></div>
+            <div class="kv">
+              <span>Android 版本</span><span id="ov-android">--</span>
+              <span>SDK</span><span id="ov-sdk">--</span>
+              <span>Agent 版本</span><span id="ov-app-version">--</span>
+              <span>设备 ID</span><span id="ov-device-id">--</span>
+              <span>短信总数</span><span id="ov-sms-count">--</span>
+              <span>在线浏览器</span><span id="ov-ui-clients">--</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="ov-adb-card">
+          <div class="card-head wrap">
+            <h3>手机端 · 无线调试与远程升级</h3>
+            <div class="section-actions">
+              <span class="badge badge-offline" id="ov-adb-badge"><i class="dot"></i><span>未检测</span></span>
+              <button class="btn btn-ghost btn-sm" id="ov-adb-refresh" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="ov-adb-body"><div class="empty">等待 Agent 连接后读取无线调试状态…</div></div>
+          <div id="ov-adb-steps" class="adb-steps hidden"></div>
+        </div>
+
+        <div class="grid two" id="ov-slots"></div>
+      </section>
+
+      <!-- ---------------------------- eSIM ---------------------------- -->
+      <section class="panel" id="tab-esim">
+        <div class="section-head">
+          <div class="seg" id="esim-slot-seg">
+            <button class="seg-item active" data-slot="0">SIM1</button>
+            <button class="seg-item" data-slot="1">SIM2</button>
+          </div>
+          <div class="section-actions">
+            <button class="btn btn-ghost btn-sm" id="esim-refresh">刷新</button>
+            <button class="btn btn-primary btn-sm" id="esim-open-download">＋ 下载新 eSIM</button>
+          </div>
+        </div>
+        <p class="banner warn" id="esim-safeguard">
+          ⚠️ 一键切卡会使当前卡暂时断开网络并重新注册（约 10–25 秒）。Agent 会确保切换过程中至少保留一个已启用配置，不会把卡切“空”。
+        </p>
+        <div id="esim-status" class="banner info hidden" role="status" aria-live="polite"></div>
+        <div id="esim-alert" class="banner danger hidden" role="alert"></div>
+        <div id="esim-se-list" class="se-list"><div class="empty">点击“刷新”从手机读取 eSIM 配置…</div></div>
+      </section>
+
+      <!-- ---------------------------- 短信 ---------------------------- -->
+      <section class="panel" id="tab-sms">
+        <div class="grid sms-layout">
+          <div class="card sms-list-card">
+            <div class="card-head wrap">
+              <h3>收件箱 / 已发送</h3>
+              <div class="section-actions">
+                <button class="btn btn-ghost btn-sm" id="sms-sync">同步手机历史短信</button>
+                <button class="btn btn-ghost btn-sm" id="sms-backfill">回补更早历史</button>
+                <button class="btn btn-ghost btn-sm hidden" id="sms-backfill-reset" type="button" title="清除已保存的回补断点，下次从最新短信重新开始">清除回补进度</button>
+              </div>
+            </div>
+            <div class="filters">
+              <input id="sms-search" class="input" placeholder="搜索号码或内容…" />
+              <select id="sms-direction" class="input select">
+                <option value="">全部</option>
+                <option value="in">收到的</option>
+                <option value="out">已发送</option>
+              </select>
+              <select id="sms-slot-filter" class="input select">
+                <option value="">全部卡槽</option>
+                <option value="0">SIM1</option>
+                <option value="1">SIM2</option>
+                <option value="unknown">未知卡槽</option>
+              </select>
+            </div>
+            <div id="sms-list" class="sms-list"><div class="empty">暂无短信</div></div>
+            <div class="pager">
+              <button class="btn btn-ghost btn-sm" id="sms-prev">上一页</button>
+              <span class="muted" id="sms-page-info">1 / 1</span>
+              <button class="btn btn-ghost btn-sm" id="sms-next">下一页</button>
+            </div>
+          </div>
+
+          <div class="card sms-send-card">
+            <div class="card-head"><h3>发送短信</h3></div>
+            <label class="field"><span>卡槽</span>
+              <select id="sms-send-slot" class="input select">
+                <option value="0">SIM1</option>
+                <option value="1">SIM2</option>
+              </select>
+            </label>
+            <label class="field"><span>收件人</span>
+              <input id="sms-send-to" class="input" placeholder="+15551234567" inputmode="tel" />
+            </label>
+            <label class="field"><span>内容</span>
+              <textarea id="sms-send-body" class="input textarea" rows="5" placeholder="保号短信内容…"></textarea>
+            </label>
+            <div class="send-actions">
+              <span class="muted" id="sms-send-count">0 字</span>
+              <button class="btn btn-primary" id="sms-send-btn">发送</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------------------------- 通话 ---------------------------- -->
+      <section class="panel" id="tab-calls">
+        <div class="grid calls-layout">
+          <div class="card call-control-card">
+            <div class="card-head wrap">
+              <h3>通话状态与拨号盘</h3>
+              <span class="chip off" id="call-state-chip">空闲</span>
+            </div>
+
+            <div class="call-status-box" id="call-status-box">
+              <div class="call-status-main">
+                <div class="call-caller" id="call-state-caller">等待通话</div>
+                <div class="call-meta">
+                  <span class="chip" id="call-state-slot">--</span>
+                  <span class="muted" id="call-state-dir">--</span>
+                  <span class="call-timer hidden" id="call-timer">00:00</span>
+                </div>
+              </div>
+              <div class="section-actions">
+                <button class="btn btn-primary btn-sm hidden" id="call-answer-btn" type="button">接听</button>
+                <button class="btn btn-danger btn-sm hidden" id="call-hangup-btn" type="button">挂断</button>
+              </div>
+            </div>
+
+            <div class="call-dial-row">
+              <select id="call-dial-slot" class="input select" aria-label="拨号卡槽">
+                <option value="0">SIM1</option>
+                <option value="1">SIM2</option>
+              </select>
+              <input id="call-dial-number" class="input" type="tel" placeholder="+15551234567" inputmode="tel" aria-label="拨打号码" />
+              <button class="btn btn-ghost" id="call-backspace-btn" type="button" title="退格">⌫</button>
+            </div>
+
+            <div class="dialpad" id="call-dialpad" aria-label="12键拨号盘">
+              <button class="dial-key" type="button" data-digit="1"><strong>1</strong><span>&nbsp;</span></button>
+              <button class="dial-key" type="button" data-digit="2"><strong>2</strong><span>ABC</span></button>
+              <button class="dial-key" type="button" data-digit="3"><strong>3</strong><span>DEF</span></button>
+              <button class="dial-key" type="button" data-digit="4"><strong>4</strong><span>GHI</span></button>
+              <button class="dial-key" type="button" data-digit="5"><strong>5</strong><span>JKL</span></button>
+              <button class="dial-key" type="button" data-digit="6"><strong>6</strong><span>MNO</span></button>
+              <button class="dial-key" type="button" data-digit="7"><strong>7</strong><span>PQRS</span></button>
+              <button class="dial-key" type="button" data-digit="8"><strong>8</strong><span>TUV</span></button>
+              <button class="dial-key" type="button" data-digit="9"><strong>9</strong><span>WXYZ</span></button>
+              <button class="dial-key" type="button" data-digit="*"><strong>*</strong><span>&nbsp;</span></button>
+              <button class="dial-key" type="button" data-digit="0"><strong>0</strong><span>+</span></button>
+              <button class="dial-key" type="button" data-digit="#"><strong>#</strong><span>&nbsp;</span></button>
+            </div>
+
+            <div class="call-dial-actions">
+              <span class="hint" id="call-dialpad-hint">空闲时点击按键输入号码；通话中点击将发送 DTMF 音。</span>
+              <button class="btn btn-primary" id="call-dial-btn" type="button">拨号</button>
+            </div>
+          </div>
+
+          <div class="card call-webrtc-card">
+            <div class="card-head wrap">
+              <h3>网页语音软电话 &amp; 音频桥接</h3>
+              <span class="badge badge-offline" id="webrtc-badge"><i class="dot"></i><span>未连接</span></span>
+            </div>
+
+            <div class="section-actions" style="margin-bottom:14px">
+              <button class="btn btn-primary btn-sm" id="webrtc-toggle-btn" type="button">开启网页语音</button>
+              <button class="btn btn-ghost btn-sm" id="webrtc-mute-btn" type="button" disabled>静音</button>
+              <button class="btn btn-ghost btn-sm" id="webrtc-test-tone" type="button" title="向当前音频桥接发送测试提示音">测试提示音</button>
+              <audio id="call-remote-audio" autoplay playsinline class="sr-audio"></audio>
+            </div>
+
+            <div class="stack">
+              <label class="field">
+                <span>音频桥接后端</span>
+                <select id="call-audio-backend" class="input select">
+                  <option value="disabled">禁用（仅控制）</option>
+                  <option value="loopback">环回自测 (Loopback)</option>
+                  <option value="sounddevice">宿主机声卡 / 蓝牙 HFP (sounddevice)</option>
+                </select>
+              </label>
+              <div class="form-grid">
+                <label class="field">
+                  <span>输入设备（拾音）</span>
+                  <select id="call-input-device" class="input select">
+                    <option value="">系统默认</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>输出设备（放音）</span>
+                  <select id="call-output-device" class="input select">
+                    <option value="">系统默认</option>
+                  </select>
+                </label>
+              </div>
+              <div class="section-actions">
+                <button class="btn btn-ghost btn-sm" id="call-devices-refresh" type="button">刷新设备</button>
+                <button class="btn btn-primary btn-sm" id="call-config-save" type="button">保存配置</button>
+              </div>
+              <div class="form-note hidden" id="call-device-warn"></div>
+              <div class="form-note" id="call-audio-note">
+                提示：浏览器麦克风权限（WebRTC 双向语音）仅在 <strong>HTTPS</strong> 或 <strong>localhost / 127.0.0.1</strong> 下可用；局域网 HTTP 访问时仍可接收远端音频并发送 DTMF，或通过 HTTPS 反代 / SSH 转发开启麦克风。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>最近通话记录</h3>
+            <button class="btn btn-ghost btn-sm" id="call-logs-refresh" type="button">刷新</button>
+          </div>
+          <div id="call-logs-list" class="stack"><div class="empty">暂无通话记录</div></div>
+        </div>
+      </section>
+
+      <!-- ------------------------- VoWiFi 出口 ------------------------- -->
+      <section class="panel" id="tab-egress">
+        <!-- ================= 1. 当前生效出口状态栏 ================= -->
+        <div class="card eg-active-card" id="egress-active-card">
+          <div class="card-head wrap">
+            <h3>当前生效出口</h3>
+            <div class="section-actions">
+              <span class="badge badge-offline" id="egress-badge"><i class="dot"></i><span>未启用</span></span>
+              <button class="btn btn-ghost btn-sm" id="egress-apply" type="button">立即应用配置</button>
+              <button class="btn btn-primary btn-sm" id="egress-export" type="button">查看 / 导出配置</button>
+            </div>
+          </div>
+
+          <div class="eg-active" id="egress-active">
+            <div class="eg-arrow">
+              <span class="eg-node eg-node-sim">
+                <span class="eg-node-label">手机出口</span>
+                <span class="eg-node-value" id="egress-active-sim">等待 SIM</span>
+              </span>
+              <span class="eg-arrow-glyph" aria-hidden="true">➜</span>
+              <span class="eg-node eg-node-target" id="egress-active-target">
+                <span class="eg-node-label">整机出口</span>
+                <span class="eg-node-value">未启用</span>
+              </span>
+            </div>
+            <p class="eg-active-detail muted" id="egress-active-detail"></p>
+            <div class="eg-mode-row">
+              <span class="eg-mode-label">出口模式</span>
+              <div class="seg" id="egress-mode-seg" role="group" aria-label="出口模式">
+                <button type="button" class="seg-item" id="egress-mode-auto" data-mode="auto">自动跟卡</button>
+                <button type="button" class="seg-item" id="egress-mode-manual" data-mode="manual">手动指定节点</button>
+                <button type="button" class="seg-item" id="egress-mode-direct" data-mode="direct">全部直连</button>
+              </div>
+              <label class="field eg-mode-field hidden" id="egress-mode-manual-wrap">
+                <span>手动出口节点</span>
+                <select class="input select" id="egress-manual-proxy"></select>
+              </label>
+            </div>
+            <div class="chip-row eg-active-chips" id="egress-active-chips"></div>
+            <p class="form-note" id="egress-written-at"></p>
+          </div>
+        </div>
+
+        <!-- ================= 2. PassWall SOCKS5 节点池 ================= -->
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>PassWall SOCKS5 节点池</h3>
+            <button class="btn btn-primary btn-sm" id="egress-proxy-open" type="button">＋ 添加 SOCKS5 节点</button>
+          </div>
+          <p class="form-note">
+            在 OpenWrt <strong>PassWall</strong> 里为每个国家节点开一个 Socks 监听（例如
+            <code>192.168.1.10:1081</code> 香港、<code>:1082</code> 美国、<code>:1083</code> 英国），
+            然后在这里登记。<strong>务必在 PassWall 的 Socks 配置里勾选 UDP</strong>，否则 IKEv2 (UDP 500/4500) 无法通过。
+          </p>
+          <div id="egress-proxies" class="ka-grid"><div class="empty">还没有 SOCKS5 节点，点击右上角「＋ 添加 SOCKS5 节点」开始。</div></div>
+        </div>
+
+        <!-- ================= 3. 按卡自动切出口规则 ================= -->
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>按卡自动切出口规则</h3>
+            <button class="btn btn-primary btn-sm" id="egress-rule-open" type="button">＋ 新增出口规则</button>
+          </div>
+          <p class="form-note">
+            手机切换 eSIM 后，系统会读取当前卡的 <code>MCC-MNC</code> 并自动把整机出口切到对应节点
+            （由 Agent 的 <code>hello</code> / <code>status</code> 触发，几秒内生效）。
+            <strong>Fail-Closed</strong>：节点 UDP 探活失败时直接阻断，绝不把 VoWiFi 泄漏到错误的国家。
+          </p>
+          <div id="egress-matches" class="egress-match-list"></div>
+          <div id="egress-rules" class="ka-grid"><div class="empty">暂无出口规则。可以为当前卡一键建规则，或从海外卡预设快速填充。</div></div>
+        </div>
+
+        <!-- ================= 4. 直连排除黑名单 ================= -->
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>直连排除黑名单（减少节点压力与延迟）</h3>
+          </div>
+          <div class="egress-switches">
+            <label class="check-row"><input type="checkbox" id="egress-bypass-china" /> 排除中国大陆流量 (<code>geosite-cn</code> + <code>geoip-cn</code>)</label>
+            <label class="check-row"><input type="checkbox" id="egress-bypass-google" /> 排除 Google 服务 (<code>geosite-google</code>)</label>
+            <label class="check-row"><input type="checkbox" id="egress-bypass-xiaomi-apple" /> 排除小米 / Apple 系统流量 (<code>geosite-xiaomi</code> + <code>geosite-apple</code>)</label>
+          </div>
+          <p class="form-note">
+            使用 <strong>SagerNet 官方 sing-box 规则集</strong>（<code>.srs</code> 二进制，源自
+            <code>v2fly/domain-list-community</code>，每 7 天自动更新），比手写域名表更完整。
+            <span class="eg-rule-set-note">规则集经当前 SOCKS5 节点下载，不会泄漏家宽 IP。</span>
+          </p>
+          <div class="form-grid">
+            <label class="field"><span>自定义直连排除域名（每行一个）</span>
+              <textarea class="input textarea" id="egress-custom-domains" rows="4" spellcheck="false"
+                        placeholder="corp.example.com&#10;nas.lan"></textarea>
+            </label>
+            <label class="field"><span>自定义直连排除 IP / CIDR（每行一个）</span>
+              <textarea class="input textarea" id="egress-custom-cidrs" rows="4" spellcheck="false"
+                        placeholder="10.0.0.0/8&#10;203.0.113.7"></textarea>
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="field"><span>局域网 DNS（直连解析）</span>
+              <input id="egress-lan-dns" class="input" placeholder="192.168.1.10" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field"><span>远程 Real-IP DNS（经节点解析，无 Fake-IP）</span>
+              <input id="egress-remote-dns" class="input" placeholder="1.1.1.1" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <div class="section-actions egress-actions">
+            <button class="btn btn-primary btn-sm" id="egress-bypass-save" type="button">保存并生成配置</button>
+            <button class="btn btn-ghost btn-sm" id="egress-passwall-export" type="button">导出 PassWall 已知 ePDG 域名</button>
+          </div>
+          <p class="form-note eg-lan-note">
+            ✅ 局域网内网流量始终直连（<code>ip_is_private</code>），<strong>绝不影响 Agent 通信与内网访问</strong>。
+          </p>
+          <p class="banner info">
+            📱 <strong>手机端只需一步</strong>：在红米手机的 Wi-Fi 设置里把当前网络改为「静态 IP」，
+            <strong>网关</strong>与 <strong>DNS</strong> 都填本 Linux 网关的 IP（例如 <code>192.168.1.50</code>），
+            即可<strong>只接管这台手机</strong>、完全不影响家里其他设备。请保持连接普通 Wi-Fi，不要插 USB 网卡。
+          </p>
+        </div>
+      </section>
+
+      <!-- ------------------------- 通知与保号 ------------------------- -->
+      <section class="panel" id="tab-automation">
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>通知渠道</h3>
+            <button class="btn btn-primary btn-sm" id="notify-open">＋ 添加渠道</button>
+          </div>
+          <div id="notify-list" class="stack"><div class="empty">尚未配置通知渠道，短信到达与保号结果将通过这些渠道推送。</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>保号任务</h3>
+            <button class="btn btn-primary btn-sm" id="keepalive-open">＋ 新建保号任务</button>
+          </div>
+          <div id="keepalive-list" class="ka-grid"><div class="empty">暂无保号任务</div></div>
+        </div>
+      </section>
+
+      <!-- ---------------------------- 审计 ---------------------------- -->
+      <section class="panel" id="tab-audit">
+        <div class="card">
+          <div class="card-head wrap">
+            <h3>审计日志</h3>
+            <div class="section-actions">
+              <select id="audit-category" class="input select">
+                <option value="">全部类型</option>
+                <option value="esim">eSIM 操作</option>
+                <option value="sms">短信</option>
+                <option value="call">通话</option>
+                <option value="egress">VoWiFi 出口</option>
+                <option value="agent">手机端 / ADB</option>
+                <option value="keepalive">保号</option>
+                <option value="notification">通知渠道</option>
+                <option value="auth">登录</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="audit-refresh">刷新</button>
+            </div>
+          </div>
+          <div id="audit-list" class="timeline"><div class="empty">暂无记录</div></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer muted">
+      <span>android-sim-gateway <span id="foot-version"></span></span>
+      <a href="/api/docs" target="_blank" rel="noopener">API 文档</a>
+    </footer>
+  </div>
+
+  <!-- ============================ 模态框 ============================ -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modal-title">标题</h3>
+        <button class="icon-btn" id="modal-close" aria-label="关闭">✕</button>
+      </div>
+      <form id="modal-form">
+        <div class="modal-body" id="modal-body"></div>
+        <div class="modal-foot">
+          <p class="error-text" id="modal-error"></p>
+          <div class="modal-buttons">
+            <button type="button" class="btn btn-ghost" id="modal-cancel">取消</button>
+            <button type="submit" class="btn btn-primary" id="modal-submit">确定</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

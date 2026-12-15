@@ -1,0 +1,8 @@
+.venv/
+.venv-win/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+coverage.xml

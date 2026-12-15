@@ -1,0 +1,25 @@
+# Runtime dependencies (pinned) for android-sim-gateway server
+fastapi==0.162.5
+uvicorn[standard]==0.54.0
+httpx==0.29.0
+pydantic==2.14.4
+
+# --- Phase 2B: voice call control + WebRTC browser softphone ---
+# aiortc: pure-Python WebRTC (SDP offer/answer, DTLS-SRTP, ICE) used by
+#         app/audio_bridge.py to bridge the browser softphone to the local
+#         audio bridge. Pulls in av / cryptography / pylibsrtp.
+# numpy:  fast int16 PCM framing, resampling helpers and DTMF tone synthesis.
+aiortc==1.15.0
+numpy==2.2.6
+
+# --- Phase 2B OPTIONAL: host sound card / Bluetooth HFP audio ---
+# sounddevice binds PortAudio, which needs the *system* shared library:
+#   Debian/Ubuntu : apt-get install libportaudio2        (Dockerfile does this)
+#   Windows 11    : bundled with the sounddevice wheel, nothing to install
+# Without it `import sounddevice` raises OSError("PortAudio library not found").
+# app/audio_bridge.py catches that and keeps working in `loopback` / `disabled`
+# mode, so this package is a safe no-op on headless Linux / WSL2.
+sounddevice==0.5.6
+
+# --- test-only (installed by Dockerfile's test stage / local dev) ---
+pytest==9.2.0

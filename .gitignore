@@ -1,0 +1,42 @@
+# Toolchains & caches
+.toolchain/
+.gradle/
+build/
+.cxx/
+local.properties
+
+# Keystores & secrets (NEVER commit)
+*.jks
+*.keystore
+keystore.properties
+.env
+
+# Python / Server runtime
+__pycache__/
+*.pyc
+.venv/
+.venv-win/
+server/data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Extra build outputs / keys / backups (never publish)
+*.apk
+*.aab
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.sqlite
+*.sqlite3
+*.bak
+*.bak-*
+.env.*
+!.env.example
+.kotlin/
+agent.apk
+
+!**/.env.example

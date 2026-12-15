@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#1565C0</color>
+    <color name="primary_dark">#0D47A1</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="surface_bg">#F5F7FA</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="text_primary">#1A1D24</color>
+    <color name="text_secondary">#5A6475</color>
+    <color name="status_connected">#1B873F</color>
+    <color name="status_disconnected">#B42318</color>
+    <color name="status_connecting">#B26A00</color>
+    <color name="log_bg">#12161C</color>
+    <color name="log_text">#D7E1EC</color>
+    <color name="launcher_bg">#0D47A1</color>
+</resources>

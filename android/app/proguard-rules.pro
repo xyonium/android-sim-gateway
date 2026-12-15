@@ -1,0 +1,2 @@
+-keep class net.typeblog.lpac_jni.** { *; }
+-keepclassmembers class net.typeblog.lpac_jni.** { *; }

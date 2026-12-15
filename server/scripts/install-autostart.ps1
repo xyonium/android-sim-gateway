@@ -1,0 +1,162 @@
+<#
+.SYNOPSIS
+  Start the android-sim-gateway server on Windows in the background and keep it
+  running across logons (no administrator rights needed).
+
+.DESCRIPTION
+  Why this exists: the server must not be tied to an interactive terminal. If it
+  is started from a shell that closes (or from an agent session that ends), the
+  process dies and the phone loses its WebSocket — which looks like "the server
+  is gone".
+
+  This script:
+    1. deploys the code to local NTFS (so WSL can be stopped freely) by calling
+       run-windows.ps1 -ExportOnly once, which also fixes up the data dir;
+    2. registers a per-user autostart entry under HKCU\...\Run (no admin needed,
+       survives reboots/logons);
+    3. starts the server right now in a hidden window, detached from this shell;
+    4. waits for /api/v1/health and prints the result.
+
+  Logs: %LOCALAPPDATA%\android-sim-gateway\logs\gateway-<date>.log
+
+.PARAMETER Port
+  Listening port (default 8787).
+
+.PARAMETER Remove
+  Unregister the autostart entry and stop the running server.
+
+.EXAMPLE
+  .\install-autostart.ps1
+  .\install-autostart.ps1 -Port 8787
+  .\install-autostart.ps1 -Remove
+#>
+param(
+    [int]$Port = 8787,
+    [switch]$Remove,
+    [switch]$AllowPrivateNotify,
+    # Full path to adb.exe (used for "one-click install to phone" from the WebUI).
+    # Leave empty to resolve "adb" from PATH; pass "" to disable the feature.
+    [string]$AdbPath,
+    # Opt in to remote APK installation over wireless adb (privileged capability).
+    [switch]$AllowAdbUpdate
+)
+
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+
+$localBase = Join-Path $env:LOCALAPPDATA "android-sim-gateway"
+$logDir = Join-Path $localBase "logs"
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$valueName = "AndroidSimGateway"
+# this script lives in server\scripts\; the launcher is one level up
+$launcher = Join-Path (Split-Path $PSScriptRoot -Parent) "run-windows.ps1"
+
+function Start-Gateway {
+    param([int]$Port, [switch]$AllowPrivateNotify)
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $log = Join-Path $logDir ("gateway-{0}.log" -f (Get-Date).ToString("yyyyMMdd"))
+    $extra = ""
+    if ($AllowPrivateNotify) { $extra = " -AllowPrivateNotify" }
+    $localLauncher = Join-Path $localBase "start-local.ps1"
+    # cmd /c start /b detaches immediately; PowerShell's Start-Process with
+    # -RedirectStandardOutput keeps the parent attached to the child's pipes and
+    # makes the caller appear to hang.
+    # cmd.exe cannot use a UNC working directory, so switch to a local path first.
+    Push-Location $env:LOCALAPPDATA
+    try {
+        $inner = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$localLauncher`""
+    } finally { Pop-Location }
+    Push-Location $env:LOCALAPPDATA
+    try { & cmd.exe /c "start `"`" /b $inner > `"$log`" 2>&1" } finally { Pop-Location }
+    Write-Host "==> started (logs: $log)" -ForegroundColor Cyan
+}
+
+if ($Remove) {
+    if (Get-ItemProperty -Path $runKey -Name $valueName -ErrorAction SilentlyContinue) {
+        Remove-ItemProperty -Path $runKey -Name $valueName
+        Write-Host "==> autostart entry removed" -ForegroundColor Cyan
+    }
+    Get-Process -Name python -ErrorAction SilentlyContinue | ForEach-Object {
+        $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine
+        if ($cmd -match "-m app") {
+            Write-Host "==> stopping PID $($_.Id)" -ForegroundColor Cyan
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "Done." -ForegroundColor Green
+    exit 0
+}
+
+# 1) make sure the code is deployed locally (run-windows.ps1 does it on demand)
+if (-not (Test-Path (Join-Path $localBase "app\app\main.py"))) {
+    Write-Host "==> deploying code to $localBase\app ..." -ForegroundColor Cyan
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $launcher -Port $Port -DeployOnly | Out-Null
+}
+
+# 2) autostart at logon (HKCU => no admin required)
+#    The registered command must NOT point at \\wsl.localhost: that path vanishes
+#    whenever WSL is stopped, which would make the gateway fail to start after a
+#    reboot. Instead we generate a tiny self-contained launcher on local NTFS.
+$localLauncher = Join-Path $localBase "start-local.ps1"
+$venvPyPath = Join-Path $localBase "venv-win\Scripts\python.exe"
+$privateNotifyLine = ""
+if ($AllowPrivateNotify) { $privateNotifyLine = '$env:GATEWAY_ALLOW_PRIVATE_NOTIFY_TARGETS = "1"' }
+$adbLines = @()
+if ($PSBoundParameters.ContainsKey("AdbPath")) {
+    if ($AdbPath) { $adbLines += ('$env:GATEWAY_ADB_PATH = "' + $AdbPath + '"') }
+    else { $adbLines += '$env:GATEWAY_ADB_PATH = ""' }
+}
+if ($AllowAdbUpdate) { $adbLines += '$env:GATEWAY_ALLOW_ADB_UPDATE = "1"' }
+$adbEnvLine = ($adbLines -join "`r`n")
+$launcherBody = @"
+# AUTO-GENERATED by server/scripts/install-autostart.ps1 - do not edit.
+# Starts android-sim-gateway from LOCAL NTFS only (no WSL dependency).
+`$ErrorActionPreference = "Stop"
+`$localBase = `$PSScriptRoot   # this file lives directly in %LOCALAPPDATA%\android-sim-gateway
+`$env:PYTHONUTF8 = "1"
+`$env:DATA_DIR   = Join-Path `$localBase "data"
+`$env:HOST       = "0.0.0.0"
+`$env:PORT       = "$Port"
+$privateNotifyLine
+`$appRoot = Join-Path `$localBase "app"
+Set-Location `$appRoot
+$adbEnvLine
+& "$venvPyPath" -m app
+"@
+Set-Content -Path $localLauncher -Value $launcherBody -Encoding ASCII
+Write-Host "==> wrote local launcher: $localLauncher" -ForegroundColor Cyan
+
+New-Item -Path $runKey -Force | Out-Null
+$cmdLine = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$localLauncher`""
+Set-ItemProperty -Path $runKey -Name $valueName -Value $cmdLine
+Write-Host "==> autostart registered: $valueName -> $localLauncher" -ForegroundColor Cyan
+
+# 3) already running?
+$existing = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+if ($existing.Count -gt 0) {
+    Write-Host "==> port $Port already served by PID $($existing[0].OwningProcess); not starting a second instance" -ForegroundColor Yellow
+} else {
+    Start-Gateway -Port $Port -AllowPrivateNotify:$AllowPrivateNotify
+}
+
+# 4) wait for health
+Write-Host "==> waiting for http://127.0.0.1:$Port/api/v1/health ..." -ForegroundColor Cyan
+$ok = $false
+for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Milliseconds 700
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 "http://127.0.0.1:$Port/api/v1/health"
+        if ($r.StatusCode -eq 200) { Write-Host "OK $($r.Content)" -ForegroundColor Green; $ok = $true; break }
+    } catch { }
+}
+if (-not $ok) {
+    Write-Warning "health check did not pass. Inspect $logDir"
+    Get-ChildItem $logDir -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
+        Select-Object -First 2 | ForEach-Object { Write-Host "--- $($_.FullName) ---"; Get-Content $_.FullName -Tail 25 }
+    exit 1
+}
+
+Write-Host ""
+Write-Host "Gateway is running detached. Autostart at logon is enabled." -ForegroundColor Green
+Write-Host "Stop:   .\install-autostart.ps1 -Remove"
+Write-Host "Logs:   $logDir"
